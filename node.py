@@ -1,4 +1,5 @@
 """One node of the cluster: chat, replicated store and logical clocks. Standard library only."""
+import http.client
 import json
 import os
 import threading
@@ -49,7 +50,7 @@ class Link:
             try:
                 body = json.dumps({"from": NODE_ID, "items": batch}).encode()
                 urllib.request.urlopen(urllib.request.Request(self.url, body), timeout=SEND_TIMEOUT).close()
-            except OSError:                     # refused, timed out or HTTP error: send the same batch again
+            except (OSError, http.client.HTTPException):    # refused, timed out, broken answer: send it again
                 time.sleep(RETRY_DELAY)
                 continue
             with lock:
