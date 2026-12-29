@@ -5,6 +5,7 @@ import os
 import threading
 import time
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -160,9 +161,55 @@ def add_version(key, new):
     store[key] = [old for old in versions if not covers(new["vc"], old["vc"])] + [new]
 
 
+# ---------- Bank account and Chandy-Lamport snapshot ----------
+# The algorithm needs FIFO channels. Money and markers use the same Link, so they cannot overtake each other.
+
+balance = 1000
+snapshots = {}                                  # id -> {"balance", "in_flight", "open": peers without a marker yet}
+
+
+def transfer(to, amount):
+    """Returns False if the transfer is not possible."""
+    global balance
+    with lock:
+        if to not in links or type(amount) is not int or not 0 < amount <= balance:
+            return False
+        balance -= amount
+        links[to].put({"type": "money", "amount": amount})
+        return True
+
+
+def on_money(sender, item):
+    global balance
+    balance += item["amount"]
+    for snapshot in snapshots.values():
+        if sender in snapshot["open"]:          # sent before the sender's marker, received after our recording
+            snapshot["in_flight"][sender].append(item["amount"])
+
+
+def start_snapshot(snapshot_id):
+    """Record the own balance and send markers, with no other event in between."""
+    with lock:
+        snapshots[snapshot_id] = {"balance": balance, "in_flight": {p: [] for p in PEERS}, "open": set(PEERS)}
+        broadcast({"type": "marker", "id": snapshot_id})
+
+
+def on_marker(sender, item):
+    if item["id"] not in snapshots:
+        start_snapshot(item["id"])
+    snapshots[item["id"]]["open"].discard(sender)       # everything the sender sent before its recording is here
+
+
+def read_snapshot(snapshot_id):
+    with lock:
+        s = snapshots.get(snapshot_id)
+        return s and {"done": not s["open"], "balance": s["balance"],
+                      "in_flight": {p: list(amounts) for p, amounts in s["in_flight"].items()}}
+
+
 # ---------- HTTP ----------
 
-HANDLERS = {"chat": on_chat, "kv": on_kv}
+HANDLERS = {"chat": on_chat, "kv": on_kv, "money": on_money, "marker": on_marker}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -193,6 +240,11 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 versions = store.get(self.key(), [])
             return self.reply(200, {"versions": versions})
+        if self.path == "/balance":
+            return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            snapshot = read_snapshot(self.path.removeprefix("/snapshot/"))
+            return self.reply(200, snapshot) if snapshot else self.reply(404, {"error": "unknown snapshot"})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -200,6 +252,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/say":
             say(body["text"])
             return self.reply(200, {"ok": True})
+        if self.path == "/transfer":
+            if transfer(body.get("to"), body.get("amount")):
+                return self.reply(200, {"ok": True})
+            return self.reply(400, {"error": "unknown node, bad amount or not enough money"})
+        if self.path == "/snapshot":
+            snapshot_id = uuid.uuid4().hex
+            start_snapshot(snapshot_id)
+            return self.reply(200, {"id": snapshot_id})
         if self.path == "/internal":
             receive(body["from"], body["items"])
             return self.reply(200, {"ok": True})
