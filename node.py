@@ -82,6 +82,8 @@ def maximum(x, y):
 lamport = 0
 vector = {}                                     # events per node that this node knows about
 log = []                                        # messages in the order this node shows them
+shown = {}                                      # number of messages from each node in the log
+waiting = []                                    # messages that arrived before something their sender had seen
 
 
 def say(text):
@@ -90,12 +92,24 @@ def say(text):
         lamport += 1
         vector[NODE_ID] = vector.get(NODE_ID, 0) + 1
         message = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vector)}
-        log.append(message)
-        broadcast({"type": "chat", "message": message})
+        item = {"type": "chat", "message": message, "seen": dict(shown)}
+        add_to_log(message)
+        broadcast(item)
 
 
 def on_chat(sender, item):
-    show(item["message"])
+    waiting.append(item)
+    while True:                                 # every shown message can unblock others
+        ready = next((i for i in waiting if can_show(i)), None)
+        if ready is None:
+            return
+        waiting.remove(ready)
+        show(ready["message"])
+
+
+def can_show(item):
+    """True if our log has everything that was in the sender's log."""
+    return all(shown.get(n, 0) >= count for n, count in item["seen"].items())
 
 
 def show(message):
@@ -104,7 +118,12 @@ def show(message):
     lamport = max(lamport, message["lamport"]) + 1
     vector.update(maximum(vector, message["vc"]))
     vector[NODE_ID] = vector.get(NODE_ID, 0) + 1
+    add_to_log(message)
+
+
+def add_to_log(message):
     log.append(message)
+    shown[message["from"]] = shown.get(message["from"], 0) + 1
 
 
 # ---------- HTTP ----------
