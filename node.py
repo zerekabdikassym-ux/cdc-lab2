@@ -5,6 +5,7 @@ import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                                             # e.g. "node-a"
 PEERS = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",")}        # {"node-b": "node-b:8000", ...}
@@ -77,6 +78,11 @@ def maximum(x, y):
     return {n: max(x.get(n, 0), y.get(n, 0)) for n in x.keys() | y.keys()}
 
 
+def covers(x, y):
+    """True if x is equal to y or after it."""
+    return all(x.get(n, 0) >= count for n, count in y.items())
+
+
 # ---------- Chat ----------
 
 lamport = 0
@@ -126,9 +132,36 @@ def add_to_log(message):
     shown[message["from"]] = shown.get(message["from"], 0) + 1
 
 
+# ---------- Replicated store ----------
+
+store = {}                                      # key -> versions [{"value": ..., "vc": ...}], all concurrent
+last_counter = {}                               # key -> the last counter this node used for it
+
+
+def write(key, value, context):
+    with lock:
+        counter = max(context.get(NODE_ID, 0), last_counter.get(key, 0)) + 1
+        last_counter[key] = counter
+        version = {"value": value, "vc": {**context, NODE_ID: counter}}
+        add_version(key, version)
+        broadcast({"type": "kv", "key": key, "version": version})
+
+
+def on_kv(sender, item):
+    add_version(item["key"], item["version"])
+
+
+def add_version(key, new):
+    """Keep only versions that no other version is after. The order of arrival does not matter."""
+    versions = store.get(key, [])
+    if any(covers(old["vc"], new["vc"]) for old in versions):
+        return                                  # we already have this version or a later one
+    store[key] = [old for old in versions if not covers(new["vc"], old["vc"])] + [new]
+
+
 # ---------- HTTP ----------
 
-HANDLERS = {"chat": on_chat}
+HANDLERS = {"chat": on_chat, "kv": on_kv}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -145,6 +178,9 @@ class Handler(BaseHTTPRequestHandler):
     def body(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
 
+    def key(self):
+        return unquote(self.path.removeprefix("/kv/"))
+
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
@@ -152,6 +188,10 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
+        if self.path.startswith("/kv/"):
+            with lock:
+                versions = store.get(self.key(), [])
+            return self.reply(200, {"versions": versions})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -165,6 +205,10 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            body = self.body()
+            write(self.key(), body["value"], body.get("context") or {})
+            return self.reply(200, {"ok": True})
         self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
