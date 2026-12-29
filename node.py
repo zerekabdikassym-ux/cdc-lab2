@@ -71,9 +71,16 @@ def receive(sender, items):
                 HANDLERS[item["type"]](sender, item)
 
 
+# ---------- Vector clocks (a missing counter means 0) ----------
+
+def maximum(x, y):
+    return {n: max(x.get(n, 0), y.get(n, 0)) for n in x.keys() | y.keys()}
+
+
 # ---------- Chat ----------
 
 lamport = 0
+vector = {}                                     # events per node that this node knows about
 log = []                                        # messages in the order this node shows them
 
 
@@ -81,7 +88,8 @@ def say(text):
     global lamport
     with lock:
         lamport += 1
-        message = {"text": text, "from": NODE_ID, "lamport": lamport}
+        vector[NODE_ID] = vector.get(NODE_ID, 0) + 1
+        message = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vector)}
         log.append(message)
         broadcast({"type": "chat", "message": message})
 
@@ -91,9 +99,11 @@ def on_chat(sender, item):
 
 
 def show(message):
-    """Receive event: update the clock and add the message to the log."""
+    """Receive event: update both clocks and add the message to the log."""
     global lamport
     lamport = max(lamport, message["lamport"]) + 1
+    vector.update(maximum(vector, message["vc"]))
+    vector[NODE_ID] = vector.get(NODE_ID, 0) + 1
     log.append(message)
 
 
